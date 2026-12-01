@@ -122,7 +122,7 @@ struct MapView: View {
 
     private var hourSlider: some View {
         HStack(spacing: 12) {
-            Text(appModel.date(forHour: Int(sliderHour)), format: .dateTime.hour())
+            Text(GymDetailFormat.clock(hour: Int(sliderHour), minute: 0))
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Theme.textPrimary)
                 .monospacedDigit()
@@ -134,7 +134,7 @@ struct MapView: View {
             .tint(Theme.brandPrimary)
             .accessibilityLabel("Time of day")
             .accessibilityValue(
-                Text(appModel.date(forHour: Int(sliderHour)), format: .dateTime.hour())
+                Text(GymDetailFormat.clock(hour: Int(sliderHour), minute: 0))
             )
         }
         .padding(.horizontal, 16)
