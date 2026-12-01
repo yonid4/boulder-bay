@@ -87,21 +87,38 @@ final class MapKitAddressSearch: NSObject, AddressSearching {
         }
         request.region = Self.bayArea
 
-        let response = try await MKLocalSearch(request: request).start()
-        guard let placemark = response.mapItems.first?.placemark else {
-            throw AddressSearchError.notFound
+        // The completion-handler form, not `try await start()`: `MKLocalSearch.Response` isn't
+        // Sendable, and before Xcode 26 (Swift 6.1, CI's toolchain) the async form can't hand it
+        // back to the main actor. The response is read inside the handler instead, and only the
+        // Sendable `PlaceAddress` crosses over.
+        let fallback = suggestion.text
+        let search = MKLocalSearch(request: request)
+        return try await withCheckedThrowingContinuation { continuation in
+            search.start { response, error in
+                continuation.resume(with: Self.placeAddress(from: response, error: error, fallback: fallback))
+            }
         }
-        return PlaceAddress(
-            address: Self.displayAddress(
+    }
+
+    /// The first map item's address and coordinates, or why there isn't one.
+    private nonisolated static func placeAddress(
+        from response: MKLocalSearch.Response?, error: (any Error)?, fallback: String
+    ) -> Result<PlaceAddress, any Error> {
+        if let error { return .failure(error) }
+        guard let placemark = response?.mapItems.first?.placemark else {
+            return .failure(AddressSearchError.notFound)
+        }
+        return .success(PlaceAddress(
+            address: displayAddress(
                 streetNumber: placemark.subThoroughfare,
                 street: placemark.thoroughfare,
                 city: placemark.locality,
                 state: placemark.administrativeArea,
-                fallback: suggestion.text
+                fallback: fallback
             ),
             latitude: placemark.coordinate.latitude,
             longitude: placemark.coordinate.longitude
-        )
+        ))
     }
 
     /// "2295 Harrison St, San Francisco, CA": short enough for a list row, without the country.
