@@ -53,7 +53,7 @@ Closing a sprint is part of the sprint, not a follow-up. In the same change that
   - [x] A1 `APIClient`
   - [x] A2 `AppModel`
   - [x] A3 `AppShell` + drawer
-- [ ] **Sprint 4 — Places in the app**
+- [x] **Sprint 4 — Places in the app**
   - [x] A4 Address search + place form
   - [x] A5 First-place gate
   - [x] A6 Places sheet
@@ -62,14 +62,14 @@ Closing a sprint is part of the sprint, not a follow-up. In the same change that
   - [x] B7 `Gym.is_member`
   - [x] A8 Gyms screen
   - [x] A9 Member pin markers
-- [ ] **Sprint 6 — Logos**
+- [x] **Sprint 6 — Logos**
   - [x] B8 Logo endpoint
   - [x] A10 `LogoStore` + `LogoImage`
 - [x] **Sprint 7 — Gym detail, backend**
   - [x] B9 Shared busyness helper
   - [x] B10 `best_time()` + `ForecastPoint.source`
   - [x] B11 `GET /api/gyms/{slug}`
-- [ ] **Sprint 8 — Gym detail, app**
+- [x] **Sprint 8 — Gym detail, app**
   - [x] A11 Detail screen
   - [x] A12 Forecast chart + best-time card
 - [x] **Sprint 9 — Rankings, backend**
@@ -79,9 +79,9 @@ Closing a sprint is part of the sprint, not a follow-up. In the same change that
 - [x] **Sprint 10 — Rankings, app**
   - [x] A13 Rankings screen
   - [x] A14 Best-right-now button
-- [ ] **Sprint 11 — v1 wrap-up**
-  - [ ] X1 On-device walkthrough
-  - [ ] X2 Docs marked as built
+- [x] **Sprint 11 — v1 wrap-up**
+  - [x] X1 On-device walkthrough
+  - [x] X2 Docs marked as built
   - [x] X3 *(optional)* `last_successful_poll_at` on `/health`
 
 ---
@@ -210,12 +210,6 @@ works, and nothing in the docs describes a 501.
 | X2 | Docs: README, both `CLAUDE.md` files, mark the plan and design as built | X1 | — |
 | X3 | *(optional)* `last_successful_poll_at` on `/health` | B2 | §11 |
 
-**Notes for open tasks** (from merged work, see the [sprint log](#sprint-log)):
-
-- **X2, `/health`:** the README and `backend/CLAUDE.md` already describe the X3 shape
-(`status`, `last_successful_poll_at`, `poll_state`); check they still match when marking the
-docs as built.
-
 ---
 
 ## Dependency tree
@@ -340,21 +334,11 @@ A13, A14, A12, A8, A9, A5, B2 → X1 → X2
 B2  → X3 (optional)
 ```
 
-### Where things stand (2026-11-03)
+### Where things stand (2026-12-01)
 
-- **Merged:** B1–B14 (the whole backend), A1–A14 and X3, on
-`claude/great-hamilton-jbc84m`. Not on `main` yet.
-- **Sprints done:** Sprint 1, Sprint 2, Sprint 3, Sprint 5, Sprint 7, Sprint 9 and Sprint 10.
-- **Ready to start:**
-  - **X1:** every task it waits on is merged.
-- **Done checks still open:**
-  - **Sprint 4:** needs a fresh account to add a first place, then add, edit, delete and switch
-  places from both the drawer and the switcher.
-  - **Sprint 6:** both tasks are merged, but "logos load once per launch" hasn't been checked on
-  a device. The 304 holds at the API level, but `LogoStore` never sends `If-None-Match` (see the
-  A10 log).
-  - **Sprint 8:** needs a run on a device, from the map card and from Gyms rows, with every
-  section showing.
+- **v1 is complete.** Every task (B1–B14, A1–A14, X1–X3) is done and all eleven sprints are
+closed, on `claude/great-hamilton-jbc84m`. Not on `main` yet.
+- **Left over, none of it v1 work:** the follow-ups in the Sprint 11 log's findings.
 
 ## Critical path
 
@@ -388,7 +372,8 @@ this shape:
 **Findings for later sprints:** … (or "None")
 ```
 
-Sprints 1, 2, 3, 5, 7, 9 and 10 are done. The entries below cover the tasks merged into
+All eleven sprints are done; 4, 6 and 8 closed with the X1 walkthrough and 11 with X2, both on
+2026-12-01. The entries below cover the tasks merged into
 `claude/great-hamilton-jbc84m`: on 2026-10-22, B1, B3, B4, B5, B8, B9, B10 and B13 first,
 then B2, B6, B7 and B11; on 2026-10-23, A1, B12 and X3, then A2, A4, A10 and B14. Two
 follow-ups to finished sprints are logged in place: `1f648fd` (2026-10-28, Sprint 5 and
@@ -626,7 +611,12 @@ with a failure screen. X2 can drop it or keep it as a safety net.
 - `RootView.signOut()` (A5) and `AppShell`'s sign-out are the same one line; X2 could share
 it.
 
-### Sprint 4 — Places in the app (in progress: all tasks merged; done check open)
+### Sprint 4 — Places in the app (done 2026-12-01)
+
+**Done check:** passed on 2026-12-01 on an iPhone, in the X1 walkthrough, against the local
+backend and hosted data. A fresh account added its first place from a suggestion and landed on the
+map with it selected and default; places were then added, edited, made default, switched and
+deleted (not the last one) from both the drawer and the switcher.
 
 **What was done:** A4, branch `worktree-agent-a13349fdc9a9e610e` (`435b6b7`, `1ee5dea`,
 `9da8e05`), merged 2026-10-23. 100 app tests passed on the branch. All files are new, under
@@ -876,7 +866,12 @@ on the background shape.
 - Two `AuthServiceTests` (`restoresAnExpiredSession…`) failed once under heavy machine load, as
 `waitForRestoration` only waits about a second. They passed on every other run.
 
-### Sprint 6 — Logos (in progress: B8, A10 merged; done check open)
+### Sprint 6 — Logos (done 2026-12-01)
+
+**Done check:** passed on 2026-12-01 on an iPhone, in the X1 walkthrough. The backend log showed
+each launch fetching all 16 `/api/gyms/{slug}/logo` URLs once (200) and never again in that
+launch; a Retry after a backend restart, with the app still open, fetched none. The 304 was
+checked at the API level when B8 merged, since `LogoStore` never sends `If-None-Match` (see A10).
 
 **What was done:** B8. `GET /api/gyms/{slug}/logo` serves `gym_logos` bytes with
 `ETag: "<sha256>"`, `Cache-Control: private, max-age=86400` and `Content-Type` from the row.
@@ -984,7 +979,11 @@ happen today.
 - Affects A1 / A11 / A12: the Swift `ForecastPoint` has no `source` yet (see the A1 note).
 - Affects B14: reuse `requested_instants()` rather than adding a third naive-`at` check.
 
-### Sprint 8 — Gym detail, app (in progress: all tasks merged; done check open)
+### Sprint 8 — Gym detail, app (done 2026-12-01)
+
+**Done check:** passed on 2026-12-01 on an iPhone, in the X1 walkthrough. Detail opened from the
+map card and from Gyms rows, and every section showed, including the forecast chart, the best-time
+card and the address, waiver and website links.
 
 **What was done:** A11, branch `worktree-agent-a4bda0a58251dadd6` (`8f68da2`, `d0b250a`, `5862900`),
 merged 2026-11-03 with A6 and A8, and checked by the user on a device from both the map card and
@@ -1221,7 +1220,11 @@ bundle, so two `loading.1.png` in different suites merge cleanly in git and then
 - `RankingsHeader`'s slider has its own copy of the map's slider logic. Folding them is a small
 cleanup.
 
-### Sprint 11 — v1 wrap-up (in progress: X3 merged; X1, X2 open)
+### Sprint 11 — v1 wrap-up (done 2026-12-01)
+
+**Done check:** passed on 2026-12-01. The X1 walkthrough worked end to end on an iPhone, and
+no doc mentions a 501 any more (checked with a search across the README, the three `CLAUDE.md`
+files and the plan, design and schema docs).
 
 **What was done:** X3, branch `worktree-x3-health-poll` (`46e39ca`, `4adaf72`), plus
 `c51efe9` at merge time. `/health` returns
@@ -1262,3 +1265,54 @@ read `unreachable` while the database was fine, so the default is now 5 s (8 s t
 real outage now takes up to 5 s to report.
 - Waiting for our own connection pool (all connections checked out) looks the same as a slow
 connect, so it reads as `unreachable`, not `overloaded`.
+
+**What was done (X1):** the on-device walkthrough, on 2026-12-01, on an iPhone against the local
+backend (`--host 0.0.0.0`, the Mac's LAN IP in `Supabase.xcconfig`) and hosted data, scheduler
+off. Every flow passed: sign up → first place → map → detail → Gyms → places → Rankings →
+the account-load failure screen with the backend stopped, then Try again once it was back →
+sign out and in. It closed the done checks of Sprints 4, 6 and 8 (see their entries).
+
+- One fix: the map's hour slider used `.dateTime.hour()`, which follows the phone's 24-hour
+setting, while Rankings, the best-pick button and detail always say "7 PM". The slider label and
+its VoiceOver value now use `GymDetailFormat.clock`, so the app is 12-hour everywhere (the user's
+call). `MapView` has no snapshots, so none changed.
+
+**Findings for later sprints:**
+
+- Affects X2: the hosted project is on the free tier and **pauses after about a week idle**. A
+paused project's host stops resolving, and the backend's database calls fail with "tenant/user
+… not found". Restore it from the dashboard; the data survives. Worth a line in the README.
+- Affects X2: the first request after the database came back returned a 500 (`asyncpg`
+"connection is closed") from a pooled connection that died with it. The engine has no
+`pool_pre_ping`; adding it would retry that case. Not changed here.
+- Affects X2: Supabase's built-in email sender allows about 2 auth emails an hour per project, so
+repeated sign-ups hit "email rate limit exceeded". The dashboard's Add user and Invite can't
+work around it: they send no `display_name`, so `handle_new_user` rejects the insert. Turning
+off "Confirm email" lets the app's sign-up create the session directly, and the app handles
+that.
+- Not checked live: `PollListener` refetching Rankings within about 20 s of a tick (the scheduler
+was off), and pull to refresh's failure banner.
+- Decided 2026-12-01 (the user's call): a place picked on Rankings does **not** move the map
+(Sprint 10's finding). The map's chip shows the new place on return, and the map stays where it
+was. Design §9 still says the map flies to it; X2 updates it.
+- Logos are fetched per gym slug, so the four Movement gyms download one mark four times and the
+two Benchmark gyms one mark twice: 16 requests for 12 marks per launch. Harmless at this size.
+- `GymDetailViewModelTests.theViewRefetchesWhenAPollBumpsLiveRefreshCount` timed out at its 10 s
+wait once in a full run and passed alone three times: a flaky timing test.
+
+**What was done (X2):** the docs now say v1 is built.
+
+- `boulder_bay_plan.md`: a status line; "API contract skeleton" (which said routes return 501)
+is now "API contract"; the schema section counts ten tables with `gym_logos` and points at
+`backend/CLAUDE.md` for the eight revisions; the travel-time cache is per saved place, not "3 ×
+16". The "not yet re-run across all 16 gyms" scraper note stays, since nothing records that run.
+- `boulder_bay_v1_design.md`: the status is "built", "Still to build" is "What this design
+added", the 501 wording is gone, and §9 Places records that a place picked on Rankings doesn't
+move the map.
+- `README.md`: a "When the hosted project misbehaves" section on the idle pause, the sign-up
+email limit and why the dashboard can't create app users. Its `/health` description already
+matched the code.
+- Root `CLAUDE.md` says v1 is built (`AGENTS.md` is a symlink to it). `backend/CLAUDE.md` and
+`app/CLAUDE.md` were already accurate and are unchanged.
+
+**Findings (X2):** None beyond the X1 list above, which holds the leftover follow-ups.

@@ -76,6 +76,20 @@ use it even though the dashboard offers it.
 Auth tokens are **ES256**, verified against `{SUPABASE_URL}/auth/v1/.well-known/jwks.json`.
 Older tutorials describe an HS256 shared secret; that path no longer applies.
 
+### When the hosted project misbehaves
+
+- **It pauses when idle.** A free-tier project pauses after about a week without activity. Its
+  host then stops resolving, `/health` reports `database: "error"`, and the log shows
+  `tenant/user postgres.<project-ref> not found`. Restore it from the dashboard; the data
+  survives, and it takes a few minutes. The first request afterwards can still fail once with
+  "connection is closed" from a pooled connection that died with the database.
+- **Sign-up emails are rate-limited.** Supabase's built-in email sender allows about 2 auth
+  emails an hour per project, so repeated test sign-ups hit "email rate limit exceeded". Turn
+  off Authentication → Sign In / Providers → Email → **Confirm email** (the app signs straight in
+  when sign-up returns a session), or set up custom SMTP.
+- **The dashboard can't create app users.** Add user and Invite send no `display_name`, which
+  the `handle_new_user` trigger requires, so the insert fails. Sign up through the app instead.
+
 ## Daily commands
 
 ### Backend

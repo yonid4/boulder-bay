@@ -1,20 +1,21 @@
 # Boulder Bay — v1 Tech Design (remaining features)
 
-Status: **agreed, not yet built.** This is the build plan for everything v1 still lacks. It
-sits beside `boulder_bay_plan.md` (product scope) and `boulder_bay_schema.md` (database design
-record). Where this document changes a decision in either of them, it says so, and that file
-links back here.
+Status: **built.** Everything below shipped in v1, and the on-device walkthrough passed on
+2026-12-01. Where the build differs from this design in detail, the sprint log in
+`boulder_bay_v1_sprints.md` records it. This document sits beside `boulder_bay_plan.md`
+(product scope) and `boulder_bay_schema.md` (database design record). Where it changes a
+decision in either of them, it says so, and that file links back here.
 
-**Already built:** sign-up/login; the Map screen (gym pins, busyness on each pin and the gym card,
-the hour slider); `GET /api/gyms`, which combines live snapshots with Google's weekly curves; and
-a Playwright scraper that you run by hand as `uv run python -m app.scrape`.
+**Built before this design:** sign-up/login; the Map screen (gym pins, busyness on each pin and
+the gym card, the hour slider); `GET /api/gyms`, which combines live snapshots with Google's
+weekly curves; and a Playwright scraper that you run by hand as `uv run python -m app.scrape`.
 
-**Still to build:**
+**What this design added:**
 
 | Area | Backend | App |
 |---|---|---|
 | Rankings | scoring, Mapbox travel times, `GET /api/rankings` | Rankings screen, "best right now" on the map |
-| Your gyms and places | `/api/me`, memberships, saved locations (all return 501 today) | Gyms screen, location switcher, places sheet, first-place onboarding |
+| Your gyms and places | `/api/me`, memberships, saved locations | Gyms screen, location switcher, places sheet, first-place onboarding |
 | Gym detail | `GET /api/gyms/{slug}`, best time to climb, logo bytes | Gym detail screen, logo loading |
 | Navigation | — | hamburger side menu |
 | Polling | APScheduler job every 30 min while gyms are open | — |
@@ -108,7 +109,7 @@ and §8, and the constraint and index names in `tests/test_models.py`.
 
 ## 4. Backend: profile, memberships, places
 
-New `app/services/me.py`. `app/api/routers/me.py` swaps its 501s for calls into it. As
+New `app/services/me.py`. `app/api/routers/me.py` calls into it. As
 everywhere, identity comes from the JWT's `sub` and never from a path, and a slug is resolved to
 `gym_id` once at the edge.
 
@@ -423,8 +424,9 @@ the shell. Existing test accounts have no places, so they land here once. That's
 - **`LocationSwitcher`**: a chip on the Map and Rankings screens showing the selected place's
   icon and label. Its menu lists every place: `house.fill` for home, `briefcase.fill` for work,
   `mappin` for other. A checkmark marks the selected one, and the last entry is **Edit
-  places…**. Picking a place sets `selectedLocationID`; the map flies to it and Rankings
-  refetches.
+  places…**. Picking a place sets `selectedLocationID`, and Rankings refetches. Picked on the
+  map, the map flies to it; picked on Rankings, the map doesn't move (it isn't on screen), and
+  its chip shows the new place on return. That was the user's call at X1, 2026-12-01.
 - **`PlacesView`** (a sheet; the same view from the switcher and the drawer):
   - The list has kind icons, a "Default" tag, swipe to delete, and "Make default". It lists home,
     then work, then other, each kind in the order it was added.

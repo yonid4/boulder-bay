@@ -1,5 +1,9 @@
 # Boulder Bay — Project Plan (v1)
 
+Status: **v1 built.** The on-device walkthrough passed on 2026-12-01. How the remaining features
+were designed is in `boulder_bay_v1_design.md`, and what was built when, with every deviation,
+is in the sprint log in `boulder_bay_v1_sprints.md`.
+
 ## One-liner
 An app that shows Bay Area bouldering gyms, how busy each one currently is, the best time to climb at each, and which gym is the best pick right now based on your location and how crowded each option is.
 
@@ -122,7 +126,7 @@ Distance is Haversine miles. If Mapbox is unreachable, fall back to `6 + miles �
 
 ### Routing
 - Mapbox Matrix API for travel time on the narrowed candidate set (chosen for free tier limits).
-- Cache aggressively: 3 locations × 16 gyms = 48 essentially-static pairs, refreshed on the order of weeks.
+- Cache aggressively: one essentially-static row per saved location and gym in `travel_times`, refreshed on the order of weeks.
 
 ### Mobile app (iOS)
 - Native SwiftUI (`App` lifecycle, `NavigationStack`, custom drawer implementation).
@@ -140,10 +144,10 @@ Distance is Haversine miles. If Mapbox is unreachable, fall back to `6 + miles �
 - iOS Simulator hits the local FastAPI server via `localhost`; a physical device hits the Mac's LAN IP over the same Wi-Fi. ngrok / Cloudflare Tunnel as a cross-network fallback (and as a way to get HTTPS).
 - iOS App Transport Security (ATS) exception required in `Info.plist` to allow HTTP traffic to the local FastAPI server during development.
 
-### API contract skeleton
-All `/api` routes require a Supabase Bearer token. ES256 JWT verification is implemented against
-the project's JWKS, but handler logic is not, so authenticated typed route skeletons return `501`.
-Supabase remains the direct sign-up/login/logout surface.
+### API contract
+All `/api` routes require a Supabase Bearer token, verified as an ES256 JWT against the
+project's JWKS, and every route below is implemented. Supabase remains the direct
+sign-up/login/logout surface.
 
 - Gyms: `GET /api/gyms?at=` · `GET /api/gyms/{slug}?at=` ·
   `GET /api/gyms/{slug}/logo`. Gym detail consolidates hours, rates, links and the local day's
@@ -162,14 +166,14 @@ the exceptions. The unimplemented ranking-preferences API remains deferred with 
 
 ### Schema
 Designed and agreed — **`boulder_bay_schema.md` is the source of truth** for the reasoning;
-the DDL itself lives in `backend/app/db/models.py`. Nine tables: `profiles` · `gyms` (bigint PK, unique `slug`, generated
+the DDL itself lives in `backend/app/db/models.py`. Ten tables: `profiles` · `gyms` (bigint PK, unique `slug`, generated
 `geog geography(Point,4326)` + GiST index) · `gym_hours` · `gym_memberships` · `saved_locations` ·
 `busyness_snapshots` (the time series we own) · `busyness_curves` (Google's weekly histogram) ·
-`ranking_prefs` · `travel_times` (Mapbox cache).
+`ranking_prefs` · `travel_times` (Mapbox cache) · `gym_logos` (the twelve logo images).
 
 **Applied.** Alembic owns the application tables and generates them from
-`backend/app/db/models.py`; two revisions are live — `7bea7599f868` (the nine tables) and
-`b00fd69a53b6` (the sixteen-gym seed). See `boulder_bay_schema.md` §8.
+`backend/app/db/models.py`. The hosted database is at `75ffc45ed87e`; `backend/CLAUDE.md` lists
+all eight revisions. See `boulder_bay_schema.md` §8.
 
 ## Seed data
 
