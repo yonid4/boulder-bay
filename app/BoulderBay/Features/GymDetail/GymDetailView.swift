@@ -67,6 +67,9 @@ extension MKMapItem {
     /// From the coordinates, since there is no stored map URL. Named so Maps shows the gym
     /// rather than a dropped pin.
     static func forGym(_ gym: Gym) -> MKMapItem {
+        // `#available` is only a runtime check: the iOS 18 SDK in CI's Xcode 16.4 has no
+        // `init(location:address:)` to compile. Swift 6.2 ships with Xcode 26, whose SDK does.
+        #if compiler(>=6.2)
         let item = if #available(iOS 26, *) {
             MKMapItem(
                 location: CLLocation(latitude: gym.latitude, longitude: gym.longitude),
@@ -75,6 +78,9 @@ extension MKMapItem {
         } else {
             MKMapItem(placemark: MKPlacemark(coordinate: gym.coordinate))
         }
+        #else
+        let item = MKMapItem(placemark: MKPlacemark(coordinate: gym.coordinate))
+        #endif
         item.name = gym.name
         return item
     }
