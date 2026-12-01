@@ -41,12 +41,18 @@ jobs:
 
   ios:
     name: iOS (xcodebuild test)
-    runs-on: macos-15
+    runs-on: macos-26
     defaults:
       run:
         working-directory: app
     steps:
       - uses: actions/checkout@v5
+
+      # The snapshot tests' reference images are recorded locally with Xcode 26.5 on the
+      # iOS 26.5 iPhone 17 simulator, and other Xcode or iOS versions render text and
+      # controls differently. Pin both to match; the image's default Xcode moves on.
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_26.5.app
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -54,16 +60,16 @@ jobs:
       - name: Generate project
         run: xcodegen generate
 
-      # Runner images change which simulators they ship; pick one rather than
-      # hardcoding a device name that silently disappears on the next image bump.
-      - name: Pick a simulator
+      # Fail loudly if the image stops shipping this simulator, rather than falling
+      # back to another one that fails every snapshot test.
+      - name: Pick the simulator
         id: sim
         run: |
           udid=$(xcrun simctl list devices available --json \
-            | jq -r '.devices | to_entries[] | select(.key | contains("iOS"))
-                     | .value[] | select(.name | startswith("iPhone")) | .udid' \
+            | jq -r '.devices["com.apple.CoreSimulator.SimRuntime.iOS-26-5"] // []
+                     | .[] | select(.name == "iPhone 17") | .udid' \
             | head -1)
-          test -n "$udid" || { echo "no iPhone simulator available"; exit 1; }
+          test -n "$udid" || { echo "no iOS 26.5 iPhone 17 simulator available"; exit 1; }
           echo "udid=$udid" >> "$GITHUB_OUTPUT"
 
       - name: Build and test
