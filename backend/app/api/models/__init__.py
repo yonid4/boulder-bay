@@ -7,10 +7,15 @@ from app.api.models.busyness import (
     ForecastPoint,
     ResolvedBusyness,
 )
-from app.api.models.common import DataEnvelope
+from app.api.models.common import DatabaseState, DataEnvelope, HealthStatus
 from app.api.models.gyms import Gym, GymBrand, GymDetail, GymHours, GymRates
-from app.api.models.locations import CreateSavedLocation, SavedLocation, UpdateSavedLocation
-from app.api.models.rankings import LocationRankings, RankedGym, Rankings
+from app.api.models.locations import (
+    CreateSavedLocation,
+    LocationKind,
+    SavedLocation,
+    UpdateSavedLocation,
+)
+from app.api.models.rankings import RankedGym, Rankings
 from app.api.models.users import UserProfile
 
 __all__ = [
@@ -19,13 +24,15 @@ __all__ = [
     "BusynessSource",
     "CreateSavedLocation",
     "DataEnvelope",
+    "DatabaseState",
     "ForecastPoint",
     "Gym",
     "GymBrand",
     "GymDetail",
     "GymHours",
     "GymRates",
-    "LocationRankings",
+    "HealthStatus",
+    "LocationKind",
     "RankedGym",
     "Rankings",
     "ResolvedBusyness",

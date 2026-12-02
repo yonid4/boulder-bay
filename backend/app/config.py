@@ -2,9 +2,10 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Supavisor's transaction-mode port. asyncpg's prepared statements don't survive
@@ -25,16 +26,39 @@ class Settings(BaseSettings):
     # JWTs are ES256, verified against {supabase_url}/auth/v1/.well-known/jwks.json.
     supabase_url: str
 
-    # Only needed if the backend ever calls Supabase's own REST/Auth API. The
-    # iOS app carries its own copy for supabase-swift.
+    # Used only by the scheduler's `poll_finished` Realtime ping (app/scrape/notify.py); empty
+    # skips the ping. The iOS app carries its own copy for supabase-swift.
     supabase_anon_key: str = ""
 
     # --- Routing --------------------------------------------------------
+    # Empty means every travel time is the haversine fallback (6 + miles x 2.3).
     mapbox_token: str = ""
+    # Straight-line prefilter for rankings: gyms farther than this aren't ranked. 50 mi.
+    ranking_radius_meters: int = Field(default=80_467, gt=0)
+
+    # --- /health --------------------------------------------------------
+    # How long /health waits on the database before naming a cause. A connection not made
+    # in time is "unreachable"; Postgres's lock_timeout firing is "locked", its
+    # statement_timeout firing is "overloaded". The total caps the whole check, so /health
+    # answers even when the server never replies. A cold connection to Supabase takes about
+    # 1.6-1.8 s, so the connect timeout leaves room for that.
+    health_connect_timeout_seconds: float = Field(default=5.0, gt=0)
+    health_lock_timeout_ms: int = Field(default=1_000, gt=0)
+    health_statement_timeout_ms: int = Field(default=2_000, gt=0)
+    health_total_timeout_seconds: float = Field(default=8.0, gt=0)
+
+    # --- Logging --------------------------------------------------------
+    # Level for the app's own `app.*` loggers. uvicorn sets up only its own loggers, so
+    # `app.main` attaches a handler at startup; without it, INFO lines such as each poll
+    # tick's summary never reach the terminal. Case-insensitive.
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
     # --- Ingestion ------------------------------------------------------
     live_poll_minutes: int = 30
     scrape_max_attempts: int = 6
+    # Run the half-hourly poll inside the API process. Off by default so tests, CI and a
+    # plain dev server never launch Chromium.
+    scheduler_enabled: bool = False
     # Chromium profile holding a signed-in Google session; signed-out Maps hides Popular
     # times. It is a live credential, so it lives outside the repo by default.
     scrape_profile_dir: Path = Path.home() / ".boulder-bay" / "chromium-profile"
@@ -64,6 +88,12 @@ class Settings(BaseSettings):
         if not value.startswith("https://") and host not in {"localhost", "127.0.0.1"}:
             raise ValueError(f"SUPABASE_URL must start with https:// (got {value!r})")
         return value.rstrip("/")
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _uppercase_level(cls, value: object) -> object:
+        """Accept `info` as well as `INFO`, the way `logging` itself names levels."""
+        return value.upper() if isinstance(value, str) else value
 
     @field_validator("scrape_profile_dir")
     @classmethod

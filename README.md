@@ -76,12 +76,26 @@ use it even though the dashboard offers it.
 Auth tokens are **ES256**, verified against `{SUPABASE_URL}/auth/v1/.well-known/jwks.json`.
 Older tutorials describe an HS256 shared secret; that path no longer applies.
 
+### When the hosted project misbehaves
+
+- **It pauses when idle.** A free-tier project pauses after about a week without activity. Its
+  host then stops resolving, `/health` reports `database: "error"`, and the log shows
+  `tenant/user postgres.<project-ref> not found`. Restore it from the dashboard; the data
+  survives, and it takes a few minutes. The first request afterwards can still fail once with
+  "connection is closed" from a pooled connection that died with the database.
+- **Sign-up emails are rate-limited.** Supabase's built-in email sender allows about 2 auth
+  emails an hour per project, so repeated test sign-ups hit "email rate limit exceeded". Turn
+  off Authentication → Sign In / Providers → Email → **Confirm email** (the app signs straight in
+  when sign-up returns a session), or set up custom SMTP.
+- **The dashboard can't create app users.** Add user and Invite send no `display_name`, which
+  the `handle_new_user` trigger requires, so the insert fails. Sign up through the app instead.
+
 ## Daily commands
 
 ### Backend
 ```bash
 cd backend
-uv run uvicorn app.main:app --reload    # http://localhost:8000
+uv run uvicorn app.main:app --reload --host 0.0.0.0
 uv run pytest                           # tests + coverage
 uv run ruff check . && uv run ruff format .
 uv run mypy app                         # strict mode
@@ -92,7 +106,12 @@ uv run alembic revision --autogenerate -m "..."
 Verify it's up:
 ```bash
 curl http://localhost:8000/health
-# {"status":"ok"}
+# {"status":"ok","last_successful_poll_at":"2026-10-22T18:30:00Z","poll_state":"known","database":"ok"}
+# last_successful_poll_at is the newest busyness snapshot's tick (null if none yet);
+# a stale value means polling stopped (Google sign-in expired, host asleep).
+# If the database couldn't be read, it is still a 200: poll_state is "unknown", the time
+# is null, and database names why: unreachable, overloaded, locked or error. The
+# HEALTH_* timeouts in .env.example set how long it waits before deciding.
 ```
 
 Scrape Google Maps Popular times into `busyness_curves` and `busyness_snapshots` — the
@@ -103,9 +122,31 @@ uv run python -m app.scrape --login        # sign in, then quit the window (Cmd+
 uv run python -m app.scrape --dry-run      # print each gym's weekly bars, write nothing
 uv run python -m app.scrape [--gym SLUG]   # scrape and write (repeat --gym to narrow)
 ```
-Nothing schedules it yet: re-run it to refresh the curves. For 45 minutes after a run,
+By hand, re-run it to refresh the curves (add `--open-only` to skip closed gyms). For 45 minutes after a run,
 the map shows the current hour as a live reading; once that hour is over, scrubbing back to it
 shows the average of what was scraped during it instead of the curve.
+
+To poll automatically, set `SCHEDULER_ENABLED=true` in `backend/.env` (default `false`). The
+API process then scrapes every gym that is open at each :00 and :30 UTC, one Chromium per tick,
+and skips the tick entirely when every gym is closed. Run it with **one worker and without
+`--reload`**: every worker or reload would start its own scheduler, and its overlap guard is
+per process.
+```bash
+uv run uvicorn app.main:app                # SCHEDULER_ENABLED=true in .env
+```
+The app prints its own logs at `LOG_LEVEL` (default `INFO`), so this command needs no
+`logging.basicConfig`. Startup logs one line saying whether the scheduler, the Realtime ping
+and Mapbox are on, and each tick logs its summary, including "no gym is open" overnight.
+The host needs full Chromium and the signed-in profile (`SCRAPE_PROFILE_DIR`). If the Google
+session expires the tick logs an ERROR and the next one retries; run `--login` again to fix it.
+
+After a tick that wrote at least one new reading, the scheduler sends a Supabase Realtime
+Broadcast so open apps refetch straight away. A manual `python -m app.scrape` sends the same
+ping, stamped with the real time, except on `--dry-run`. It is event `poll_finished` on the public channel
+`polls`, payload `{"tick_at": "<ISO 8601 UTC>", "updated": <gyms with a reading>, "failed": <n>}`.
+It carries no gym data, so the app still reads everything from FastAPI. It needs
+`SUPABASE_ANON_KEY`; without it the ping is skipped. A ping that can't be sent within 10 s logs a
+WARNING and is dropped. It never fails the tick.
 
 ### Database
 

@@ -58,3 +58,44 @@ def test_scrape_profile_dir_expands_home() -> None:
 
 def test_scrape_profile_dir_defaults_outside_the_repo() -> None:
     assert make_settings().scrape_profile_dir == Path.home() / ".boulder-bay" / "chromium-profile"
+
+
+def test_ranking_radius_defaults_to_fifty_miles() -> None:
+    assert make_settings().ranking_radius_meters == 80_467
+
+
+def test_ranking_radius_must_be_positive() -> None:
+    with pytest.raises(ValidationError, match="greater than 0"):
+        make_settings(ranking_radius_meters="0")
+
+
+def test_health_timeouts_defaults() -> None:
+    settings = make_settings()
+    assert settings.health_connect_timeout_seconds == 5.0
+    assert settings.health_lock_timeout_ms == 1000
+    assert settings.health_statement_timeout_ms == 2000
+    assert settings.health_total_timeout_seconds == 8.0
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "health_connect_timeout_seconds",
+        "health_lock_timeout_ms",
+        "health_statement_timeout_ms",
+        "health_total_timeout_seconds",
+    ],
+)
+def test_health_timeouts_must_be_positive(field: str) -> None:
+    with pytest.raises(ValidationError, match=field):
+        make_settings(**{field: "0"})
+
+
+def test_log_level_defaults_to_info_and_accepts_lowercase() -> None:
+    assert make_settings().log_level == "INFO"
+    assert make_settings(log_level="debug").log_level == "DEBUG"
+
+
+def test_rejects_an_unknown_log_level() -> None:
+    with pytest.raises(ValidationError):
+        make_settings(log_level="loud")

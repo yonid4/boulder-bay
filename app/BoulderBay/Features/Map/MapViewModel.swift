@@ -1,40 +1,33 @@
 import Foundation
 import MapKit
 
-/// Drives the map screen: the gym list, which pin is selected, the hour of today the gyms
-/// are resolved for, and the camera region that frames them.
+/// Drives the map screen: which pin is selected, and the camera. Owned by `AppShell`, so both
+/// outlast `MapView`, which is rebuilt each time the route changes. The gym list and the hour it
+/// is resolved for live on `AppModel`, shared with other screens.
 @MainActor
 @Observable
 final class MapViewModel {
-    enum LoadState: Equatable {
-        case idle
-        case loading
-        case loaded
-        case failed(String)
+    private(set) var selectedGymID: Gym.ID?
+    /// Whether the best-pick button is waiting on the rankings.
+    private(set) var isFindingBestPick = false
+    /// Why the best-pick button couldn't fly anywhere: nothing is open, or the request failed.
+    private(set) var bestPickMessage: String?
+    /// Where the camera last came to rest, for a rebuilt `MapView` to open on. Nil until the
+    /// camera has first fit the gyms. It changes with every pan, which nothing redraws for.
+    @ObservationIgnored private(set) var cameraRegion: MKCoordinateRegion?
+
+    let appModel: AppModel
+
+    init(appModel: AppModel) {
+        self.appModel = appModel
     }
 
-    private(set) var gyms: [Gym] = []
-    private(set) var state: LoadState = .idle
-    private(set) var selectedGymID: Gym.ID?
-    /// The hour of today (0–23) the gyms are resolved for. Defaults to the current hour
-    /// with the minutes dropped, so 5:59 PM starts at 17.
-    var selectedHour: Int
+    var gyms: [Gym] {
+        appModel.gyms
+    }
 
-    private let apiClient: APIClient
-    private let calendar: Calendar
-    private let now: @Sendable () -> Date
-    /// The hour an in-flight load is fetching, so a repeat of the same load is skipped.
-    private var loadingHour: Int?
-
-    init(
-        apiClient: APIClient,
-        calendar: Calendar = .current,
-        now: @escaping @Sendable () -> Date = { .now }
-    ) {
-        self.apiClient = apiClient
-        self.calendar = calendar
-        self.now = now
-        selectedHour = calendar.component(.hour, from: now())
+    var state: AppModel.LoadState {
+        appModel.gymsState
     }
 
     var selectedGym: Gym? {
@@ -46,30 +39,96 @@ final class MapViewModel {
         return nil
     }
 
-    /// Today at `hour`:00 in the device's timezone.
-    func date(forHour hour: Int) -> Date {
-        calendar.date(bySettingHour: hour, minute: 0, second: 0, of: now()) ?? now()
+    func load() async {
+        await appModel.loadGyms()
+        // A gym can disappear between loads (deactivated); don't keep a dangling selection.
+        if selectedGym == nil { selectedGymID = nil }
     }
 
-    func load() async {
-        let hour = selectedHour
-        guard loadingHour != hour else { return }
-        loadingHour = hour
-        state = .loading
+    /// For the map appearing: keeps a list already loaded for the selected hour.
+    func loadIfNeeded() async {
+        guard !appModel.hasGymsForSelectedHour else { return }
+        await load()
+    }
+
+    /// The region for the camera's first fit: the first time there are gyms to frame, however
+    /// long that took (a retry, a load the slider replaced), and only once.
+    func regionForFirstFit() -> MKCoordinateRegion? {
+        guard cameraRegion == nil, let region = Self.region(fitting: gyms) else { return nil }
+        cameraRegion = region
+        return region
+    }
+
+    /// Records where the camera came to rest. Before the first fit it is only on its default,
+    /// which isn't worth returning to.
+    func cameraMoved(to region: MKCoordinateRegion) {
+        guard cameraRegion != nil else { return }
+        cameraRegion = region
+    }
+
+    /// The region to fly to when `location` is chosen, close enough for the pin labels to show.
+    /// As in the mockup, it also drops the selected gym. Recording the camera here stops a first
+    /// fit that hasn't happened yet from pulling it away again.
+    func flyTo(_ location: SavedLocation) -> MKCoordinateRegion {
+        let region = MKCoordinateRegion(
+            center: CLLocationCoordinate2D(
+                latitude: location.latitude, longitude: location.longitude
+            ),
+            span: MKCoordinateSpan(latitudeDelta: Self.placeSpan, longitudeDelta: Self.placeSpan)
+        )
+        cameraRegion = region
+        clearSelection()
+        return region
+    }
+
+    private static let placeSpan: CLLocationDegrees = 0.12
+
+    /// Selects rank 1 for the selected place and hour, returning the region to fly to, or nil when
+    /// there's nowhere to go: `bestPickMessage` says why, unless the user moved to another place
+    /// or hour while this waited, which makes the answer out of date.
+    func findBestPick() async -> MKCoordinateRegion? {
+        guard !isFindingBestPick else { return nil }
+        let hour = appModel.selectedHour
+        isFindingBestPick = true
+        bestPickMessage = nil
+        defer { isFindingBestPick = false }
 
         do {
-            let gyms = try await apiClient.gyms(at: date(forHour: hour))
-            // The hour moved while this was in flight; the newer load owns the result.
-            guard hour == selectedHour else { return }
-            self.gyms = gyms
-            // A gym can disappear between loads (deactivated); don't keep a dangling selection.
-            if selectedGym == nil { selectedGymID = nil }
-            state = .loaded
+            let rankings = try await appModel.rankingsForSelection(limit: 1)
+            guard
+                hour == appModel.selectedHour,
+                rankings.location.id == appModel.selectedLocationID
+            else { return nil }
+
+            guard let best = rankings.rankedGyms.first?.gym else {
+                bestPickMessage = RankingsFormat.nothingOpen(
+                    near: rankings.location.label, hour: hour, isNow: appModel.isSelectedHourNow
+                )
+                return nil
+            }
+            select(best)
+            return region(flyingTo: best)
         } catch {
-            guard hour == selectedHour else { return }
-            state = .failed(Self.message(for: error))
+            guard hour == appModel.selectedHour else { return nil }
+            bestPickMessage = APIError.message(for: error)
+            return nil
         }
-        loadingHour = nil
+    }
+
+    func dismissBestPickMessage() {
+        bestPickMessage = nil
+    }
+
+    /// Centres `gym`, zooming in to at least `placeSpan` as a place does, but never out: the
+    /// mockup's `max(zoom, 12)`.
+    private func region(flyingTo gym: Gym) -> MKCoordinateRegion {
+        let span = min(cameraRegion?.span.longitudeDelta ?? Self.placeSpan, Self.placeSpan)
+        let region = MKCoordinateRegion(
+            center: gym.coordinate,
+            span: MKCoordinateSpan(latitudeDelta: span, longitudeDelta: span)
+        )
+        cameraRegion = region
+        return region
     }
 
     func select(_ gym: Gym) {
@@ -91,6 +150,18 @@ final class MapViewModel {
         let label = "\(level.rawValue.capitalized) · \(percent)%"
         return busyness.source == .live ? "\(label) · Live" : label
     }
+
+    /// Where a pin sits among overlapping pins: the selected gym on top, then member gyms, then
+    /// the rest — the mockup's `zIndexOffset` (selected 1000, member 500, others 0). SwiftUI's
+    /// `Map` has no such setting; it put pins lower on the screen in front whatever their list
+    /// order, which is why the map is an `MKMapView`.
+    static func zPriority(isSelected: Bool, isMember: Bool) -> MKAnnotationViewZPriority {
+        if isSelected { return .max }
+        return isMember ? memberZPriority : .defaultUnselected
+    }
+
+    /// Between `.defaultUnselected` (500) and `.max` (1000).
+    static let memberZPriority = MKAnnotationViewZPriority(rawValue: 750)
 
     /// A region framing every gym, or `nil` for an empty list so the caller keeps its default.
     static func region(fitting gyms: [Gym]) -> MKCoordinateRegion? {
@@ -123,17 +194,4 @@ final class MapViewModel {
 
     private static let regionPadding = 1.35
     private static let minimumSpan = 0.02
-
-    private static func message(for error: Error) -> String {
-        switch error {
-        case APIError.badStatus(401):
-            "Your session has expired. Sign in again."
-        case APIError.badStatus(let code):
-            "The server returned an error (\(code))."
-        case APIError.decoding:
-            "The server sent something unexpected."
-        default:
-            "Couldn't reach the server. Check your connection."
-        }
-    }
 }

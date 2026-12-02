@@ -84,23 +84,54 @@ After any change to `env.py`, run `alembic revision --autogenerate` and confirm 
   worker thread and runs every browser call there; `asyncio.to_thread` would hop threads.
 
 ## Database state
-Seven revisions are applied to the hosted project: `7bea7599f868` (the first nine tables,
+Eight revisions are applied to the hosted project: `7bea7599f868` (the first nine tables,
 RLS on with zero policies), `b00fd69a53b6` (16 gyms, 112 `gym_hours` rows),
 `502a92ea0636` (revoking anon access to `alembic_version`), `dba1c1f91ed2` (the `gym_logos`
 table and `gyms.logo_id`), `92a96b89e01d` (the twelve logo images, 574 KB, and the gym →
-mark mapping), `4f8c2d1a9b73` (required, trimmed 1–80 character profile display names), and
-`b91e4d2c7a60` (ASCII letter/space display names). `alembic current` should report
-`b91e4d2c7a60`. Supabase migrations `20260915160500` and `20260915164000` create profiles
-from `auth.users` signup metadata and enforce the same character rule. There are no grants
+mark mapping), `4f8c2d1a9b73` (required, trimmed 1–80 character profile display names),
+`b91e4d2c7a60` (ASCII letter/space display names), and `75ffc45ed87e`
+(`saved_locations.kind`, `home`/`work`/`other` defaulting to `other`, checked by
+`saved_locations_kind_valid`, plus the partial unique indexes `saved_locations_one_home_idx`
+and `saved_locations_one_work_idx`; applied 2026-10-22). `alembic current` should report
+`75ffc45ed87e`. Its `upgrade()` matched a read-only autogenerate against the hosted database, apart from the
+check constraint, which autogenerate never emits. Supabase migrations `20260915160500` and
+`20260915164000` create profiles from `auth.users` signup metadata and enforce the same character rule. There are no grants
 to `anon`/`authenticated` anywhere in `public`. Four parts of the core migration are
 hand-written because autogenerate cannot emit them (the two `geog` generated columns,
 `gyms_geog_idx`, the `auth.users` FK, and the RLS block) — read the comments in the revision
-before changing it. `GET /api/gyms` reads `gyms`, `gym_hours`, `busyness_curves` and
-`busyness_snapshots`; the scraper writes the last two. **Nothing reads the other tables yet,
-`gym_logos` included**. The typed API contract includes the logo route and `logo_url`, but
-serving the bytes remains unimplemented and `logo_url` is `null` until it is.
+before changing it.
+
+Which routes touch which tables:
+- **`GET /health`:** reads `max(busyness_snapshots.observed_at)` for
+  `last_successful_poll_at` (null when there are no snapshots). Unauthenticated. If that
+  query fails it still answers 200, with `poll_state: "unknown"`, a null time, and the
+  cause in `database` (`unreachable` / `overloaded` / `locked` / `error`), classified by
+  `classify_database_error` in `app/main.py` from the timeouts in the `HEALTH_*` settings.
+- **`GET /api/gyms` and `GET /api/gyms/{slug}`:** read `gyms`, `gym_hours`,
+  `busyness_curves`, `busyness_snapshots` and the caller's `gym_memberships` rows (for
+  `is_member`). The scraper and the scheduler write `busyness_curves` and
+  `busyness_snapshots`.
+- **`GET /api/gyms/{slug}/logo`:** reads `gym_logos` through `gyms.logo_id` and serves the
+  bytes. `logo_url` on a gym points at this route, or is `null` when the gym has no logo.
+- **`GET /api/me`:** reads `profiles`.
+- **`/api/me/memberships`:** `GET` reads `gym_memberships` (joined to `gyms`); `POST` and
+  `DELETE` write it.
+- **`/api/me/locations`:** reads and writes `saved_locations`. A `PATCH` that changes a
+  location's latitude or longitude also deletes that location's `travel_times` rows.
+- **`GET /api/rankings`:** reads one of the caller's `saved_locations` (by `location_id`, or
+  their default), the active `gyms` within `RANKING_RADIUS_METERS` of it (`ST_DWithin` on
+  `gyms_geog_idx`), the same busyness tables as the gym list, and the caller's
+  `gym_memberships`. Gyms closed at `at` are dropped before travel times, so they never
+  reach Mapbox or `travel_times`. It writes `ranking_prefs` (the caller's row, created with the defaults
+  on first use) and `travel_times` (missing or stale pairs, from Mapbox or the fallback),
+  and commits both together once.
 
 ## Dependency notes
+- `supabase` (supabase-py) is used only by `app/scrape/notify.py`, for the scheduler's
+  `poll_finished` Realtime ping. Each tick connects, waits for the channel join, sends, and
+  closes: `subscribe()` returns before the server acknowledges the join, and a message sent
+  before then is only buffered. Its `realtime` package caps `websockets` below 16, which
+  pulled it down from 17.1 to 15.0.1.
 - geoalchemy2's `alembic_helpers.include_object` is deliberately NOT used — it only filters
   spatial *table names* (`spatial_ref_sys` and friends), which guard 2 above already handles.
 - The scraper's `aria-label` parsing contract, including the U+202F narrow no-break space

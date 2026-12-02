@@ -1,5 +1,9 @@
 # Boulder Bay — Project Plan (v1)
 
+Status: **v1 built.** The on-device walkthrough passed on 2026-12-01. How the remaining features
+were designed is in `boulder_bay_v1_design.md`, and what was built when, with every deviation,
+is in the sprint log in `boulder_bay_v1_sprints.md`.
+
 ## One-liner
 An app that shows Bay Area bouldering gyms, how busy each one currently is, the best time to climb at each, and which gym is the best pick right now based on your location and how crowded each option is.
 
@@ -20,7 +24,7 @@ An app that shows Bay Area bouldering gyms, how busy each one currently is, the 
 - Best time to climb, per gym (based on historical patterns, not just live data).
 - "Best gym for me right now" ranking.
 - Mark which gyms you're a member of to boost them in the rankings.
-- Location input: a set home location plus a couple of other saved spots (e.g. work, a friend's place).
+- Location input: any number of saved places, each tagged home, work or other (at most one home and one work; at least one place of any kind). See `boulder_bay_v1_design.md` §1.
 
 **Out of scope for v1:**
 - Real-time GPS/device location (planned for v2).
@@ -69,7 +73,8 @@ There is **no Settings screen.** Profile and sign-out live in the side menu; mem
 ### Prototype ranking formula
 ```text
 score = 100 − 0.6 × busy% − 0.5 × min(travelMinutes, 60) + 15 if member
-Note: Includes a −60 penalty for closed gyms. Weights are designed to be user-configurable.
+Note: Weights are designed to be user-configurable. The prototype also had a −60 penalty for closed
+gyms; v1 leaves closed gyms out of the ranking instead (boulder_bay_v1_design.md §7).
 ```
 
 Distance is Haversine miles. If Mapbox is unreachable, fall back to `6 + miles × 2.3` for travel minutes so rankings never hard-fail. Scoring runs in plain Python rather than SQL, since weights are user-configurable and inputs come from two sources — this keeps it unit-testable.
@@ -121,7 +126,7 @@ Distance is Haversine miles. If Mapbox is unreachable, fall back to `6 + miles �
 
 ### Routing
 - Mapbox Matrix API for travel time on the narrowed candidate set (chosen for free tier limits).
-- Cache aggressively: 3 locations × 16 gyms = 48 essentially-static pairs, refreshed on the order of weeks.
+- Cache aggressively: one essentially-static row per saved location and gym in `travel_times`, refreshed on the order of weeks.
 
 ### Mobile app (iOS)
 - Native SwiftUI (`App` lifecycle, `NavigationStack`, custom drawer implementation).
@@ -139,10 +144,10 @@ Distance is Haversine miles. If Mapbox is unreachable, fall back to `6 + miles �
 - iOS Simulator hits the local FastAPI server via `localhost`; a physical device hits the Mac's LAN IP over the same Wi-Fi. ngrok / Cloudflare Tunnel as a cross-network fallback (and as a way to get HTTPS).
 - iOS App Transport Security (ATS) exception required in `Info.plist` to allow HTTP traffic to the local FastAPI server during development.
 
-### API contract skeleton
-All `/api` routes require a Supabase Bearer token. ES256 JWT verification is implemented against
-the project's JWKS, but handler logic is not, so authenticated typed route skeletons return `501`.
-Supabase remains the direct sign-up/login/logout surface.
+### API contract
+All `/api` routes require a Supabase Bearer token, verified as an ES256 JWT against the
+project's JWKS, and every route below is implemented. Supabase remains the direct
+sign-up/login/logout surface.
 
 - Gyms: `GET /api/gyms?at=` · `GET /api/gyms/{slug}?at=` ·
   `GET /api/gyms/{slug}/logo`. Gym detail consolidates hours, rates, links and the local day's
@@ -151,23 +156,24 @@ Supabase remains the direct sign-up/login/logout surface.
   `POST|DELETE /api/me/memberships/{gym_slug}` · `GET|POST /api/me/locations` ·
   `GET|PATCH|DELETE /api/me/locations/{location_id}`. User identity always comes from the JWT,
   never a path parameter.
-- Rankings: `GET /api/rankings?at=&limit=` returns an independently ordered gym list for every
-  saved location, allowing the app to switch between up to three locations without refetching.
-  Ranked results include travel minutes, so the Mapbox cache has no public endpoint.
+- Rankings: `GET /api/rankings?location_id=&at=&limit=` returns the ordered gym list for one
+  saved location — the one chosen in the switcher — since locations are now unlimited (see
+  `boulder_bay_v1_design.md` §7). Ranked results include travel minutes, so the Mapbox cache
+  has no public endpoint.
 
 Successful JSON responses use `{"data": ...}`. Logo bytes and `204 No Content` mutations are
 the exceptions. The unimplemented ranking-preferences API remains deferred with its UI.
 
 ### Schema
 Designed and agreed — **`boulder_bay_schema.md` is the source of truth** for the reasoning;
-the DDL itself lives in `backend/app/db/models.py`. Nine tables: `profiles` · `gyms` (bigint PK, unique `slug`, generated
+the DDL itself lives in `backend/app/db/models.py`. Ten tables: `profiles` · `gyms` (bigint PK, unique `slug`, generated
 `geog geography(Point,4326)` + GiST index) · `gym_hours` · `gym_memberships` · `saved_locations` ·
 `busyness_snapshots` (the time series we own) · `busyness_curves` (Google's weekly histogram) ·
-`ranking_prefs` · `travel_times` (Mapbox cache).
+`ranking_prefs` · `travel_times` (Mapbox cache) · `gym_logos` (the twelve logo images).
 
 **Applied.** Alembic owns the application tables and generates them from
-`backend/app/db/models.py`; two revisions are live — `7bea7599f868` (the nine tables) and
-`b00fd69a53b6` (the sixteen-gym seed). See `boulder_bay_schema.md` §8.
+`backend/app/db/models.py`. The hosted database is at `75ffc45ed87e`; `backend/CLAUDE.md` lists
+all eight revisions. See `boulder_bay_schema.md` §8.
 
 ## Seed data
 
@@ -214,7 +220,7 @@ resolve to the right venue.
 Mockup saved locations: Home (Redwood City), Office (SoMa SF), Ryan's (Berkeley).
 
 ## Open Questions
-1. **Ranking weights have no UI.** The plan requires them configurable; the mockup has no screen for them. Assumed: expose via `/api/me/prefs` with defaults, no app UI in v1.
+1. ~~**Ranking weights have no UI.**~~ **Resolved.** Weights live in `ranking_prefs`, created lazily with the DDL defaults on the first rankings read. No prefs API and no UI in v1. See `boulder_bay_v1_design.md` §1.
 2. ~~**Gym seed data is unverified.**~~ **Resolved.** All 16 gyms hand-verified — including
    addresses, website and waiver links, The Studio's $25/$30 tier, and that every
    `google_maps_query` resolves to the right venue. Seeded as revision `b00fd69a53b6`.

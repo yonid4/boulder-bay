@@ -1,4 +1,5 @@
 import Foundation
+import MapKit
 import Testing
 
 @testable import BoulderBay
@@ -46,6 +47,16 @@ struct MapViewModelTests {
         #expect(model.state == .failed("Your session has expired. Sign in again."))
     }
 
+    @Test func conflictShowsTheServersMessageAsItIs() async {
+        stub(status: 409, body: Data(#"{"detail": "Add a place first"}"#.utf8))
+        defer { StubURLProtocol.removeHandler(forHost: host) }
+
+        let model = makeModel()
+        await model.load()
+
+        #expect(model.state == .failed("Add a place first"))
+    }
+
     @Test func retryingAfterAFailureRecovers() async {
         let failFirst = LockedBox(true)
         StubURLProtocol.setHandler(forHost: host) { request in
@@ -72,19 +83,6 @@ struct MapViewModelTests {
 
     // MARK: Hour
 
-    @Test func selectedHourDefaultsToTheCurrentHourWithMinutesDropped() {
-        // 17:59:59 on 2026-09-23 in Los Angeles.
-        let model = makeModel(now: Self.date(hour: 17, minute: 59, second: 59))
-        #expect(model.selectedHour == 17)
-    }
-
-    @Test func dateForHourIsTodayOnTheHour() {
-        let model = makeModel(now: Self.date(hour: 17, minute: 59, second: 59))
-        #expect(model.date(forHour: 9) == Self.date(hour: 9))
-        #expect(model.date(forHour: 0) == Self.date(hour: 0))
-        #expect(model.date(forHour: 23) == Self.date(hour: 23))
-    }
-
     @Test func loadRequestsTheSelectedHour() async throws {
         let queries = LockedBox<[String]>([])
         StubURLProtocol.setHandler(forHost: host) { request in
@@ -95,7 +93,7 @@ struct MapViewModelTests {
 
         let model = makeModel(now: Self.date(hour: 17, minute: 59))
         await model.load()
-        model.selectedHour = 9
+        model.appModel.selectedHour = 9
         await model.load()
 
         // 17:00 and 09:00 PDT, sent as UTC instants.
@@ -148,6 +146,130 @@ struct MapViewModelTests {
 
         #expect(model.gyms.map(\.id) == ["dogpatch"])
         #expect(model.selectedGymID == nil)
+    }
+
+    // MARK: Appearing again
+
+    @Test func appearingAgainKeepsAListLoadedForThisHour() async {
+        let requests = countRequests(status: { _ in 200 })
+        defer { StubURLProtocol.removeHandler(forHost: host) }
+
+        let model = makeModel()
+        await model.loadIfNeeded()
+        await model.loadIfNeeded()
+
+        #expect(requests.withValue { $0 } == 1)
+        #expect(model.gyms.count == 2)
+    }
+
+    @Test func appearingAgainLoadsWhenTheListIsForAnotherHour() async {
+        let requests = countRequests(status: { _ in 200 })
+        defer { StubURLProtocol.removeHandler(forHost: host) }
+
+        let model = makeModel()
+        await model.loadIfNeeded()
+        model.appModel.selectedHour = (model.appModel.selectedHour + 2) % 24
+        await model.loadIfNeeded()
+
+        #expect(requests.withValue { $0 } == 2)
+    }
+
+    @Test func appearingAgainRetriesAFailedLoad() async {
+        let requests = countRequests(status: { $0 == 1 ? 500 : 200 })
+        defer { StubURLProtocol.removeHandler(forHost: host) }
+
+        let model = makeModel()
+        await model.loadIfNeeded()
+        #expect(model.errorMessage != nil)
+
+        await model.loadIfNeeded()
+
+        #expect(requests.withValue { $0 } == 2)
+        #expect(model.state == .loaded)
+    }
+
+    // MARK: Camera
+
+    @Test func theFirstFitWaitsForGymsAndHappensOnce() async {
+        stub(status: 200, body: GymDecodingTests.payload)
+        defer { StubURLProtocol.removeHandler(forHost: host) }
+
+        let model = makeModel()
+        #expect(model.regionForFirstFit() == nil)
+
+        await model.load()
+
+        #expect(model.regionForFirstFit() != nil)
+        #expect(model.regionForFirstFit() == nil)
+    }
+
+    @Test func aFirstLoadThatFailedStillFitsOnceARetryBringsGyms() async {
+        _ = countRequests(status: { $0 == 1 ? 500 : 200 })
+        defer { StubURLProtocol.removeHandler(forHost: host) }
+
+        let model = makeModel()
+        await model.load()
+        #expect(model.regionForFirstFit() == nil)
+
+        await model.load()
+
+        #expect(model.regionForFirstFit() != nil)
+    }
+
+    @Test func theCameraIsOnlyRememberedOnceItHasFitTheGyms() async {
+        stub(status: 200, body: GymDecodingTests.payload)
+        defer { StubURLProtocol.removeHandler(forHost: host) }
+
+        let model = makeModel()
+        let moved = MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: 37.8, longitude: -122.3),
+            span: MKCoordinateSpan(latitudeDelta: 0.02, longitudeDelta: 0.02)
+        )
+
+        // MapKit reports the default region as it settles, before there are gyms.
+        model.cameraMoved(to: .bayArea)
+        #expect(model.cameraRegion == nil)
+
+        await model.load()
+        let fit = model.regionForFirstFit()
+        #expect(fit != nil)
+        #expect(model.cameraRegion?.center.latitude == fit?.center.latitude)
+
+        model.cameraMoved(to: moved)
+
+        #expect(model.cameraRegion?.center.latitude == 37.8)
+        #expect(model.cameraRegion?.span.longitudeDelta == 0.02)
+        // Having been moved, it never jumps back to fitting the gyms.
+        #expect(model.regionForFirstFit() == nil)
+    }
+
+    // MARK: Shared list
+
+    @Test func theGymsAreTheAppModels() async {
+        stub(status: 200, body: GymDecodingTests.payload)
+        defer { StubURLProtocol.removeHandler(forHost: host) }
+
+        let model = makeModel()
+        await model.load()
+
+        #expect(model.appModel.gyms.map(\.id) == ["dogpatch", "mission"])
+        #expect(model.appModel.gymsState == .loaded)
+    }
+
+    // MARK: Pin order
+
+    @Test func memberPinsSitAboveTheOthers() {
+        let member = MapViewModel.zPriority(isSelected: false, isMember: true)
+        let other = MapViewModel.zPriority(isSelected: false, isMember: false)
+
+        #expect(member.rawValue > other.rawValue)
+    }
+
+    @Test func theSelectedPinSitsAboveEveryMember() {
+        let member = MapViewModel.zPriority(isSelected: false, isMember: true).rawValue
+
+        #expect(MapViewModel.zPriority(isSelected: true, isMember: false).rawValue > member)
+        #expect(MapViewModel.zPriority(isSelected: true, isMember: true).rawValue > member)
     }
 
     // MARK: Labels
@@ -209,14 +331,13 @@ struct MapViewModelTests {
     private func makeModel(now: Date = .now) -> MapViewModel {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StubURLProtocol.self]
+        let apiClient = APIClient(
+            baseURL: URL(string: "https://\(host)")!,
+            session: URLSession(configuration: configuration),
+            accessToken: { "test-token" }
+        )
         return MapViewModel(
-            apiClient: APIClient(
-                baseURL: URL(string: "https://\(host)")!,
-                session: URLSession(configuration: configuration),
-                accessToken: { "test-token" }
-            ),
-            calendar: Self.calendar,
-            now: { now }
+            appModel: AppModel(apiClient: apiClient, calendar: Self.calendar, now: { now })
         )
     }
 
@@ -233,6 +354,21 @@ struct MapViewModelTests {
                 year: 2026, month: 9, day: 23, hour: hour, minute: minute, second: second
             )
         )!
+    }
+
+    /// Answers each request with the gyms and the status for its number, counting from 1.
+    private func countRequests(status: @escaping @Sendable (Int) -> Int) -> LockedBox<Int> {
+        let requests = LockedBox(0)
+        StubURLProtocol.setHandler(forHost: host) { request in
+            let count = requests.withValue { value -> Int in
+                value += 1
+                return value
+            }
+            return (
+                Self.response(for: request, status: status(count)), GymDecodingTests.payload
+            )
+        }
+        return requests
     }
 
     private func stub(status: Int, body: Data) {
@@ -258,6 +394,7 @@ struct MapViewModelTests {
                 "latitude": 37.7567,
                 "longitude": -122.3903,
                 "logo_url": null,
+                "is_member": false,
                 "busyness": {
                     "at": "2026-09-13T18:00:00Z",
                     "is_open": true,
@@ -287,6 +424,7 @@ struct MapViewModelTests {
             latitude: latitude,
             longitude: longitude,
             logoUrl: nil,
+            isMember: false,
             busyness: ResolvedBusyness(
                 at: Date(timeIntervalSince1970: 1_789_322_400),
                 isOpen: isOpen,

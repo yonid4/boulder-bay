@@ -9,11 +9,11 @@ hour, once it is over, see `observed_pct`); forecast (the weekly curve's row for
 local hour); or open with no value, which means "no forecast" and is never shown as 0.
 """
 
-from collections.abc import Iterable, Sequence
-from datetime import UTC, datetime, timedelta
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from app.api.models import BusynessLevel, BusynessSource, ResolvedBusyness
+from app.api.models import BusynessLevel, BusynessSource, ForecastPoint, ResolvedBusyness
 from app.db import models as db
 
 # How old a snapshot may be, by the wall clock, and still count as live.
@@ -35,6 +35,19 @@ def local_hour(at: datetime, timezone: str) -> tuple[datetime, datetime]:
     return start, start + timedelta(hours=1)
 
 
+def local_day(at: datetime, timezone: str) -> tuple[date, datetime, datetime]:
+    """The local date that `at` falls in, and that day's UTC bounds `[start, end)`.
+
+    The bounds are consecutive local midnights, so a DST day spans 23 or 25 hours.
+    """
+
+    zone = ZoneInfo(timezone)
+    day = at.astimezone(zone).date()
+    start = datetime.combine(day, time(), tzinfo=zone).astimezone(UTC)
+    end = datetime.combine(day + timedelta(days=1), time(), tzinfo=zone).astimezone(UTC)
+    return day, start, end
+
+
 def resolve_is_open(at: datetime, timezone: str, hours: Iterable[db.GymHours]) -> bool:
     """Whether a gym with these opening hours is open at the instant `at`.
 
@@ -49,6 +62,21 @@ def resolve_is_open(at: datetime, timezone: str, hours: Iterable[db.GymHours]) -
     clock = local.time()
     return any(
         row.opens_at <= clock < row.closes_at for row in hours if row.day_of_week == day_of_week
+    )
+
+
+def minutes(clock: time) -> int:
+    return clock.hour * 60 + clock.minute
+
+
+def open_during(hours: Iterable[db.GymHours], day_of_week: int, hour: int) -> bool:
+    """Whether the gym is open at any point in local hour `hour` of `day_of_week`."""
+
+    start, end = hour * 60, hour * 60 + 60
+    return any(
+        minutes(row.opens_at) < end and minutes(row.closes_at) > start
+        for row in hours
+        if row.day_of_week == day_of_week
     )
 
 
@@ -118,6 +146,22 @@ def resolve_busyness(
 
     if not resolve_is_open(at, timezone, hours):
         return ResolvedBusyness(at=at, is_open=False)
+    return resolve_open_busyness(
+        at, now=now, timezone=timezone, curve_pct=curve_pct, snapshots=snapshots
+    )
+
+
+def resolve_open_busyness(
+    at: datetime,
+    *,
+    now: datetime,
+    timezone: str,
+    curve_pct: int | None,
+    snapshots: Sequence[db.BusynessSnapshot],
+) -> ResolvedBusyness:
+    """Resolve `at` for a gym already known to be open then: live, observed, forecast, or
+    open with no value. Arguments are as for `resolve_busyness`."""
+
     latest = max(snapshots, key=lambda row: row.observed_at, default=None)
     if (
         latest is not None
@@ -149,3 +193,86 @@ def resolve_busyness(
             source=BusynessSource.FORECAST,
         )
     return ResolvedBusyness(at=at, is_open=True)
+
+
+def best_time(
+    at: datetime,
+    *,
+    timezone: str,
+    hours: Iterable[db.GymHours],
+    curve: Mapping[int, int],
+) -> ForecastPoint | None:
+    """The quietest open hour still to come on `at`'s local day, or None.
+
+    `curve` maps local hour to the curve's `busy_pct` for that day of the week. Only
+    hours that start after `at`'s local hour and that the gym is open for at all
+    (`open_during`) and that have a curve row can be picked; the lowest percentage wins
+    and ties go to the earliest hour. The curve is used rather than live or observed
+    values because this predicts the future. None means no hour qualifies.
+    """
+
+    hours = list(hours)
+    day_of_week, current_hour = local_slot(at, timezone)
+    candidates = [
+        (curve[hour], hour)
+        for hour in range(current_hour + 1, 24)
+        if hour in curve and open_during(hours, day_of_week, hour)
+    ]
+    if not candidates:
+        return None
+    pct, hour = min(candidates)
+    local = at.astimezone(ZoneInfo(timezone))
+    start, end = local_hour(local.replace(hour=hour), timezone)
+    return ForecastPoint(
+        starts_at=start,
+        ends_at=end,
+        busy_pct=pct,
+        level=level_for(pct),
+        source=BusynessSource.FORECAST,
+    )
+
+
+def forecast_points(
+    at: datetime,
+    *,
+    now: datetime,
+    timezone: str,
+    hours: Iterable[db.GymHours],
+    curve: Mapping[int, int],
+    snapshots: Sequence[db.BusynessSnapshot],
+) -> list[ForecastPoint]:
+    """One point per hour of `at`'s local day that the gym is open for at all.
+
+    Each point is resolved like the map resolves its hour (`resolve_open_busyness`):
+    finished hours are observed, else the curve; the hour in progress at `now` is live
+    when fresh, else the curve; later hours are the curve, or no value. `curve` maps local
+    hour to `busy_pct` for that day of the week, and `snapshots` must cover the day and
+    the live window before `now`. Hours are stepped in UTC between local midnights, so a
+    DST day has 23 or 25 points at most, never a skipped or doubled instant.
+    """
+
+    hours = list(hours)
+    _, start, end = local_day(at, timezone)
+    points: list[ForecastPoint] = []
+    starts_at = start
+    while starts_at < end:
+        day_of_week, hour = local_slot(starts_at, timezone)
+        if open_during(hours, day_of_week, hour):
+            resolved = resolve_open_busyness(
+                starts_at,
+                now=now,
+                timezone=timezone,
+                curve_pct=curve.get(hour),
+                snapshots=snapshots,
+            )
+            points.append(
+                ForecastPoint(
+                    starts_at=starts_at,
+                    ends_at=starts_at + timedelta(hours=1),
+                    busy_pct=resolved.busy_pct,
+                    level=resolved.level,
+                    source=resolved.source,
+                )
+            )
+        starts_at += timedelta(hours=1)
+    return points

@@ -16,11 +16,12 @@ from app.api.models import (
     GymBrand,
     GymHours,
     GymRates,
-    LocationRankings,
+    LocationKind,
     RankedGym,
     Rankings,
     ResolvedBusyness,
     SavedLocation,
+    UpdateSavedLocation,
 )
 
 EXPECTED_OPERATIONS = {
@@ -35,6 +36,8 @@ EXPECTED_OPERATIONS = {
     "/api/rankings": {"get"},
 }
 
+STUBBED_OPERATIONS: set[tuple[str, str]] = set()
+
 
 def test_openapi_registers_the_api_contract(client: TestClient) -> None:
     schema = client.get("/openapi.json").json()
@@ -45,11 +48,10 @@ def test_openapi_registers_the_api_contract(client: TestClient) -> None:
         for method in methods:
             operation = schema["paths"][path][method]
             assert operation["security"] == [{"HTTPBearer": []}]
-            if (path, method) == ("/api/gyms", "get"):
-                assert "200" in operation["responses"]
-                assert "501" not in operation["responses"]
-            else:
+            if (path, method) in STUBBED_OPERATIONS:
                 assert "501" in operation["responses"]
+            else:
+                assert "501" not in operation["responses"]
 
     assert "/api/login" not in schema["paths"]
     assert "/api/logout" not in schema["paths"]
@@ -65,11 +67,20 @@ def test_openapi_describes_queries_and_png_logo(client: TestClient) -> None:
     assert [parameter["name"] for parameter in gym_parameters] == ["at"]
 
     ranking_parameters = schema["paths"]["/api/rankings"]["get"]["parameters"]
-    assert [parameter["name"] for parameter in ranking_parameters] == ["at", "limit"]
-    limit_schema = ranking_parameters[1]["schema"]
+    assert [parameter["name"] for parameter in ranking_parameters] == ["location_id", "at", "limit"]
+    assert ranking_parameters[0]["required"] is False
+    limit_schema = ranking_parameters[2]["schema"]
     assert limit_schema["default"] == 16
     assert limit_schema["minimum"] == 1
     assert limit_schema["maximum"] == 16
+
+    ranking_responses = schema["paths"]["/api/rankings"]["get"]["responses"]
+    assert {"200", "404", "409", "422"} <= set(ranking_responses)
+    ranking_schema = schema["components"]["schemas"]["Rankings"]
+    assert set(ranking_schema["properties"]) == {"at", "location", "ranked_gyms"}
+    ranked_gym_schema = schema["components"]["schemas"]["RankedGym"]
+    assert set(ranked_gym_schema["properties"]) == {"rank", "score", "travel_minutes", "gym"}
+    assert "LocationRankings" not in schema["components"]["schemas"]
 
     logo_response = schema["paths"]["/api/gyms/{slug}/logo"]["get"]["responses"]["200"]
     assert "image/png" in logo_response["content"]
@@ -80,7 +91,7 @@ def test_api_routes_require_bearer_auth(client: TestClient) -> None:
     assert unauthenticated.status_code == 401
 
 
-def test_grouped_rankings_serialize_with_explicit_wire_names() -> None:
+def test_rankings_serialize_one_location_with_explicit_wire_names() -> None:
     at = datetime(2026, 9, 13, 18, tzinfo=UTC)
     busyness = ResolvedBusyness(
         at=at,
@@ -97,6 +108,7 @@ def test_grouped_rankings_serialize_with_explicit_wire_names() -> None:
         latitude=37.7567,
         longitude=-122.3903,
         logo_url="http://localhost:8000/api/gyms/dogpatch/logo",
+        is_member=True,
         busyness=busyness,
     )
     location = SavedLocation(
@@ -106,31 +118,24 @@ def test_grouped_rankings_serialize_with_explicit_wire_names() -> None:
         latitude=37.4852,
         longitude=-122.2364,
         is_default=True,
+        kind=LocationKind.HOME,
     )
     response = DataEnvelope(
         data=Rankings(
             at=at,
-            locations=[
-                LocationRankings(
-                    location=location,
-                    ranked_gyms=[
-                        RankedGym(
-                            rank=1,
-                            score=72.4,
-                            travel_minutes=14.2,
-                            is_member=True,
-                            gym=gym,
-                        )
-                    ],
-                )
-            ],
+            location=location,
+            ranked_gyms=[RankedGym(rank=1, score=72.4, travel_minutes=14.2, gym=gym)],
         )
     )
 
     payload = response.model_dump(mode="json")
-    ranked_gym = payload["data"]["locations"][0]["ranked_gyms"][0]
+    assert set(payload["data"]) == {"at", "location", "ranked_gyms"}
+    assert payload["data"]["location"]["kind"] == "home"
+    ranked_gym = payload["data"]["ranked_gyms"][0]
+    assert set(ranked_gym) == {"rank", "score", "travel_minutes", "gym"}
     assert ranked_gym["gym"]["slug"] == "dogpatch"
     assert ranked_gym["gym"]["brand"] == "touchstone"
+    assert ranked_gym["gym"]["is_member"] is True
     assert ranked_gym["gym"]["busyness"] == {
         "at": "2026-09-13T18:00:00Z",
         "is_open": True,
@@ -154,6 +159,7 @@ def test_forecast_supports_an_explicit_open_hour_data_gap() -> None:
 
     assert forecast.points[0].busy_pct is None
     assert forecast.points[0].level is None
+    assert forecast.points[0].source is None
     assert forecast.best_time is None
 
 
@@ -161,6 +167,7 @@ def test_location_request_rejects_unknown_fields_and_invalid_coordinates() -> No
     with pytest.raises(ValidationError):
         CreateSavedLocation(
             label="Home",
+            kind=LocationKind.HOME,
             latitude=91,
             longitude=-122.2364,
             make_default=True,
@@ -170,11 +177,45 @@ def test_location_request_rejects_unknown_fields_and_invalid_coordinates() -> No
         CreateSavedLocation.model_validate(
             {
                 "label": "Home",
+                "kind": "home",
                 "latitude": 37.4852,
                 "longitude": -122.2364,
                 "is_default": True,
             }
         )
+
+
+def test_location_kind_is_required_on_create_and_optional_on_update() -> None:
+    created = CreateSavedLocation.model_validate(
+        {"label": "Office", "kind": "work", "latitude": 37.78, "longitude": -122.4}
+    )
+    assert created.kind is LocationKind.WORK
+
+    with pytest.raises(ValidationError):
+        CreateSavedLocation.model_validate(
+            {"label": "Office", "latitude": 37.78, "longitude": -122.4}
+        )
+
+    with pytest.raises(ValidationError):
+        CreateSavedLocation.model_validate(
+            {"label": "Office", "kind": "gym", "latitude": 37.78, "longitude": -122.4}
+        )
+
+    assert UpdateSavedLocation().kind is None
+    assert UpdateSavedLocation.model_validate({"kind": "other"}).kind is LocationKind.OTHER
+
+
+def test_saved_location_serializes_kind_as_a_string() -> None:
+    location = SavedLocation(
+        id=UUID("d16878be-c4bc-462f-8929-c464b6a5efad"),
+        label="Office",
+        latitude=37.78,
+        longitude=-122.4,
+        is_default=False,
+        kind=LocationKind.WORK,
+    )
+
+    assert location.model_dump(mode="json")["kind"] == "work"
 
 
 def test_schema_uses_local_clock_times_for_hours_and_rates() -> None:

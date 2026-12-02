@@ -2,57 +2,96 @@ import MapKit
 import SwiftUI
 
 struct MapView: View {
-    @State private var model: MapViewModel
-    @State private var cameraPosition: MapCameraPosition = .region(.bayArea)
-    @State private var showsLabels = false
+    private let model: MapViewModel
+    private let appModel: AppModel
+    @State private var region: MKCoordinateRegion
+    /// Bumped to move the map to `region`; see `GymMapView.regionChange`.
+    @State private var regionChange = 0
+    @State private var showsLabels: Bool
     /// The slider's live value. The model's hour, and the refetch, only follow it once a
     /// drag ends, so scrubbing across the day doesn't fire a request per step.
     @State private var sliderHour: Double
     @State private var isDraggingHour = false
+    private let onOpenGym: (Gym) -> Void
 
-    init(apiClient: APIClient) {
-        let model = MapViewModel(apiClient: apiClient)
-        _model = State(initialValue: model)
-        _sliderHour = State(initialValue: Double(model.selectedHour))
+    /// The mockup shows pin labels from Leaflet zoom 11, which is roughly a 0.27° longitude
+    /// span at phone width.
+    private static let maximumLabelSpan: CLLocationDegrees = 0.3
+
+    init(model: MapViewModel, onOpenGym: @escaping (Gym) -> Void = { _ in }) {
+        self.model = model
+        appModel = model.appModel
+        self.onOpenGym = onOpenGym
+        let region = model.cameraRegion
+        _region = State(initialValue: region ?? .bayArea)
+        _showsLabels = State(
+            initialValue: region.map { $0.span.longitudeDelta <= Self.maximumLabelSpan } ?? false
+        )
+        _sliderHour = State(initialValue: Double(model.appModel.selectedHour))
     }
 
     var body: some View {
-        Map(position: $cameraPosition) {
-            ForEach(model.gyms) { gym in
-                Annotation(gym.name, coordinate: gym.coordinate) {
-                    GymPinView(
-                        gym: gym,
-                        isSelected: model.selectedGymID == gym.id,
-                        showsLabel: showsLabels
-                    )
-                    .onTapGesture { model.select(gym) }
-                }
-                // The pin draws its own label; MapKit must not add a second one.
-                .annotationTitles(.hidden)
-            }
-        }
-        .mapStyle(.standard(pointsOfInterest: .excludingAll))
+        GymMapView(
+            gyms: model.gyms,
+            memberships: appModel.memberships,
+            selectedGymID: model.selectedGymID,
+            showsLabels: showsLabels,
+            region: region,
+            regionChange: regionChange,
+            onSelect: { model.select($0) },
+            onClearSelection: { model.clearSelection() },
+            onSpanChange: { showsLabels = $0 <= Self.maximumLabelSpan },
+            onRegionChange: { model.cameraMoved(to: $0) }
+        )
         .ignoresSafeArea()
-        // The mockup shows pin labels from Leaflet zoom 11, which is roughly a 0.27°
-        // longitude span at phone width.
-        .onMapCameraChange(frequency: .continuous) { context in
-            showsLabels = context.region.span.longitudeDelta <= 0.3
-        }
-        .onTapGesture { model.clearSelection() }
         .overlay(alignment: .center) { loadingIndicator }
         .overlay(alignment: .bottom) { selectedGymCard }
         .overlay(alignment: .top) {
             VStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    MenuButton()
+                    LocationSwitcher(
+                        locations: appModel.locationsInDisplayOrder,
+                        selected: appModel.selectedLocation,
+                        onSelect: { appModel.selectLocation(id: $0.id) }
+                    )
+                    Spacer(minLength: 0)
+                }
                 hourSlider
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    BestPickButton(
+                        title: RankingsFormat.bestButton(
+                            hour: appModel.selectedHour, isNow: appModel.isSelectedHourNow
+                        ),
+                        isLoading: model.isFindingBestPick,
+                        action: showBestPick
+                    )
+                }
+                bestPickBanner
                 failureBanner
             }
             .padding(.horizontal, 16)
             .padding(.top, 62)
         }
-        .task {
-            await model.load()
-            if let region = MapViewModel.region(fitting: model.gyms) {
-                withAnimation { cameraPosition = .region(region) }
+        // Starts again each time this screen appears, including back from gym detail; a list
+        // already loaded for this hour stays. `AppModel` refreshes it on poll pings.
+        .task { await model.loadIfNeeded() }
+        // The hour moved without the slider: the app came back after a long absence.
+        .onChange(of: appModel.selectedHour) { _, hour in
+            sliderHour = Double(hour)
+            model.dismissBestPickMessage()
+        }
+        .onChange(of: appModel.selectedLocationID) {
+            model.dismissBestPickMessage()
+            guard let location = appModel.selectedLocation else { return }
+            region = model.flyTo(location)
+            regionChange += 1
+        }
+        .onChange(of: model.gyms.isEmpty, initial: true) {
+            if let region = model.regionForFirstFit() {
+                self.region = region
+                regionChange += 1
             }
         }
     }
@@ -69,7 +108,11 @@ struct MapView: View {
     @ViewBuilder
     private var selectedGymCard: some View {
         if let gym = model.selectedGym {
-            SelectedGymCard(gym: gym) { model.clearSelection() }
+            SelectedGymCard(
+                gym: gym,
+                onDismiss: { model.clearSelection() },
+                onOpen: { onOpenGym(gym) }
+            )
                 .padding(.horizontal, 16)
                 .padding(.bottom, 28)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -79,7 +122,7 @@ struct MapView: View {
 
     private var hourSlider: some View {
         HStack(spacing: 12) {
-            Text(model.date(forHour: Int(sliderHour)), format: .dateTime.hour())
+            Text(GymDetailFormat.clock(hour: Int(sliderHour), minute: 0))
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Theme.textPrimary)
                 .monospacedDigit()
@@ -91,7 +134,7 @@ struct MapView: View {
             .tint(Theme.brandPrimary)
             .accessibilityLabel("Time of day")
             .accessibilityValue(
-                Text(model.date(forHour: Int(sliderHour)), format: .dateTime.hour())
+                Text(GymDetailFormat.clock(hour: Int(sliderHour), minute: 0))
             )
         }
         .padding(.horizontal, 16)
@@ -106,9 +149,36 @@ struct MapView: View {
 
     private func commitHour() {
         let hour = Int(sliderHour)
-        guard hour != model.selectedHour else { return }
-        model.selectedHour = hour
+        guard hour != appModel.selectedHour else { return }
+        appModel.selectedHour = hour
         Task { await model.load() }
+    }
+
+    private func showBestPick() {
+        Task {
+            guard let region = await model.findBestPick() else { return }
+            self.region = region
+            regionChange += 1
+        }
+    }
+
+    @ViewBuilder
+    private var bestPickBanner: some View {
+        if let message = model.bestPickMessage {
+            HStack(spacing: 12) {
+                Text(message)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.textPrimary)
+                Spacer(minLength: 0)
+                Button("OK") { model.dismissBestPickMessage() }
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.brandPrimary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .shadow(color: Theme.shadow.opacity(0.14), radius: 24, y: 8)
+        }
     }
 
     @ViewBuilder
@@ -147,5 +217,6 @@ extension MKCoordinateRegion {
 }
 
 #Preview {
-    MapView(apiClient: APIClient(accessToken: { "preview-token" }))
+    let apiClient = APIClient(accessToken: { "preview-token" })
+    MapView(model: MapViewModel(appModel: AppModel(apiClient: apiClient)))
 }

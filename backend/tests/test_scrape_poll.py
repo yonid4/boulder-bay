@@ -1,5 +1,7 @@
+import logging
 from collections.abc import Sequence
 from datetime import UTC, datetime, time
+from types import TracebackType
 from typing import Any
 
 import pytest
@@ -7,7 +9,14 @@ from sqlalchemy.dialects import postgresql
 
 from app.db import models as db
 from app.scrape.parse import CrowdReading, NoChartData
-from app.scrape.poll import GymResult, PollSummary, curve_rows, open_during, run_poll
+from app.scrape.poll import (
+    GymResult,
+    PollSummary,
+    curve_rows,
+    load_and_poll,
+    load_gyms,
+    run_poll,
+)
 from app.scrape.providers import ProviderUnavailable
 
 LA = "America/Los_Angeles"
@@ -56,18 +65,29 @@ class FakeProvider:
         return outcome
 
 
+class FakeResult:
+    def __init__(self, snapshot_id: int | None) -> None:
+        self.snapshot_id = snapshot_id
+
+    def scalar_one_or_none(self) -> int | None:
+        return self.snapshot_id
+
+
 class FakeSession:
-    def __init__(self, fail_executes: int = 0) -> None:
+    def __init__(self, fail_executes: int = 0, *, snapshot_exists: bool = False) -> None:
         self.statements: list[Any] = []
         self.commits = 0
         self.rollbacks = 0
         self.fail_executes = fail_executes
+        # The snapshot insert's RETURNING comes back empty when the tick already has a row.
+        self.snapshot_exists = snapshot_exists
 
-    async def execute(self, statement: Any) -> None:
+    async def execute(self, statement: Any) -> FakeResult:
         if self.fail_executes:
             self.fail_executes -= 1
             raise RuntimeError("connection reset")
         self.statements.append(statement)
+        return FakeResult(None if self.snapshot_exists else 1)
 
     async def commit(self) -> None:
         self.commits += 1
@@ -100,26 +120,6 @@ async def poll(
         now=NOW,
         dry_run=dry_run,
     )
-
-
-class TestOpenDuring:
-    def test_hour_inside_opening_hours(self) -> None:
-        assert open_during(HOURS, FRIDAY, 12) is True
-
-    def test_opening_and_closing_hours(self) -> None:
-        assert open_during(HOURS, FRIDAY, 7) is True
-        assert open_during(HOURS, FRIDAY, 6) is False
-        assert open_during(HOURS, FRIDAY, 21) is True
-        assert open_during(HOURS, FRIDAY, 22) is False
-
-    def test_partial_hour_counts_as_open(self) -> None:
-        half = [hours_row(1, FRIDAY, time(6, 30), time(22, 30))]
-        assert open_during(half, FRIDAY, 6) is True
-        assert open_during(half, FRIDAY, 22) is True
-        assert open_during(half, FRIDAY, 23) is False
-
-    def test_day_without_hours_is_closed(self) -> None:
-        assert open_during(HOURS, 3, 12) is False
 
 
 class TestCurveRows:
@@ -176,6 +176,53 @@ class TestRunPoll:
         assert summary.results[0].curve_rows == 15
         assert summary.results[0].error is None
         assert summary.no_data is False
+
+    async def test_snapshot_insert_returns_its_id(self) -> None:
+        session = FakeSession()
+
+        await poll(session, FakeProvider({"dogpatch": [reading()]}), [gym_row(1, "dogpatch")])
+
+        assert "RETURNING busyness_snapshots.id" in sql(session.statements[-1])
+
+    async def test_an_existing_snapshot_is_kept_and_logged(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        session = FakeSession(snapshot_exists=True)
+
+        with caplog.at_level(logging.INFO, logger="app"):
+            summary = await poll(
+                session, FakeProvider({"dogpatch": [reading()]}), [gym_row(1, "dogpatch")]
+            )
+
+        assert summary.results[0].error is None
+        assert session.commits == 1
+        assert any(
+            r.levelno == logging.INFO and "dogpatch: a snapshot for" in r.getMessage()
+            for r in caplog.records
+        )
+
+    async def test_a_new_snapshot_logs_no_duplicate(self, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.INFO, logger="app"):
+            await poll(
+                FakeSession(), FakeProvider({"dogpatch": [reading()]}), [gym_row(1, "dogpatch")]
+            )
+
+        assert not any("already exists" in r.getMessage() for r in caplog.records)
+
+    async def test_each_successful_gym_logs_its_reading_at_debug(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.DEBUG, logger="app"):
+            await poll(
+                FakeSession(),
+                FakeProvider({"dogpatch": [reading()]}),
+                [gym_row(1, "dogpatch")],
+                dry_run=True,
+            )
+
+        (line,) = [r for r in caplog.records if r.levelno == logging.DEBUG]
+        assert line.getMessage().startswith("dogpatch: live 58% / usual 30%")
+        assert line.getMessage().endswith("(dry run, not written)")
 
     async def test_snapshot_only_when_no_bar_is_in_open_hours(self) -> None:
         session = FakeSession()
@@ -276,6 +323,144 @@ class TestRunPoll:
 
         assert summary.no_data is True
         assert all(result.error for result in summary.results)
+
+
+class FakeScalars:
+    def __init__(self, rows: list[Any]) -> None:
+        self.rows = rows
+
+    def all(self) -> list[Any]:
+        return self.rows
+
+
+class FakeReadSession(FakeSession):
+    """Answers `load_gyms` with its gyms, then their hours, and records the statements."""
+
+    def __init__(self, gyms: list[db.Gym], hours: list[db.GymHours]) -> None:
+        super().__init__()
+        self.answers = [gyms, hours]
+
+    async def scalars(self, statement: Any) -> FakeScalars:
+        self.statements.append(statement)
+        return FakeScalars(self.answers.pop(0))
+
+
+class TestLoadGyms:
+    async def test_groups_hours_by_gym(self) -> None:
+        gyms = [gym_row(1, "dogpatch"), gym_row(2, "mosaic")]
+        rows = [hours_row(1, FRIDAY, time(7), time(22)), hours_row(2, 0, time(10), time(19))]
+        session = FakeReadSession(gyms, rows)
+
+        loaded, hours = await load_gyms(session, [])  # type: ignore[arg-type]
+
+        assert loaded == gyms
+        assert hours == {1: [rows[0]], 2: [rows[1]]}
+        assert "slug IN" not in sql(session.statements[0])
+
+    async def test_limits_to_the_given_slugs(self) -> None:
+        session = FakeReadSession([gym_row(1, "dogpatch")], [])
+
+        await load_gyms(session, ["dogpatch"])  # type: ignore[arg-type]
+
+        assert "slug IN" in sql(session.statements[0])
+
+    async def test_unknown_slug_raises(self) -> None:
+        session = FakeReadSession([gym_row(1, "dogpatch")], [])
+
+        with pytest.raises(LookupError, match="mosaic"):
+            await load_gyms(session, ["dogpatch", "mosaic"])  # type: ignore[arg-type]
+
+
+class FakeOpenProvider:
+    """A provider that records being opened and closed around its fetches."""
+
+    def __init__(self, provider: FakeProvider) -> None:
+        self.provider = provider
+        self.opened = 0
+        self.closed = 0
+
+    async def __aenter__(self) -> FakeProvider:
+        self.opened += 1
+        return self.provider
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.closed += 1
+
+
+class TestLoadAndPoll:
+    # NOW is Friday 09:50 local: dogpatch is open 07:00-22:00, mosaic has no Friday row.
+    def session(self) -> FakeReadSession:
+        gyms = [gym_row(1, "dogpatch"), gym_row(2, "mosaic")]
+        rows = [hours_row(1, FRIDAY, time(7), time(22)), hours_row(2, 0, time(10), time(19))]
+        return FakeReadSession(gyms, rows)
+
+    async def test_polls_every_loaded_gym_by_default(self) -> None:
+        session = self.session()
+        provider = FakeProvider({"dogpatch": [reading()], "mosaic": [reading()]})
+
+        summary = await load_and_poll(
+            session,  # type: ignore[arg-type]
+            lambda: FakeOpenProvider(provider),
+            now=NOW,
+        )
+
+        assert provider.calls == ["dogpatch", "mosaic"]
+        assert [result.slug for result in summary.results] == ["dogpatch", "mosaic"]
+        # The read transaction ends before the browser opens, then each gym commits once.
+        assert session.commits == 1 + 2
+
+    async def test_open_only_skips_gyms_closed_at_now(self) -> None:
+        provider = FakeProvider({"dogpatch": [reading()]})
+
+        summary = await load_and_poll(
+            self.session(),  # type: ignore[arg-type]
+            lambda: FakeOpenProvider(provider),
+            now=NOW,
+            open_only=True,
+        )
+
+        assert provider.calls == ["dogpatch"]
+        assert [result.slug for result in summary.results] == ["dogpatch"]
+
+    async def test_no_open_gym_never_opens_the_provider(self) -> None:
+        opened = FakeOpenProvider(FakeProvider({}))
+        sunday_night = datetime(2026, 9, 28, 5, 0, tzinfo=UTC)  # Sunday 22:00 PDT
+
+        summary = await load_and_poll(
+            self.session(),  # type: ignore[arg-type]
+            lambda: opened,
+            now=sunday_night,
+            open_only=True,
+        )
+
+        assert opened.opened == 0
+        assert summary.results == []
+        assert summary.no_data is False
+
+    async def test_provider_is_closed_after_the_poll(self) -> None:
+        opened = FakeOpenProvider(FakeProvider({"dogpatch": [reading()], "mosaic": [reading()]}))
+
+        await load_and_poll(self.session(), lambda: opened, now=NOW)  # type: ignore[arg-type]
+
+        assert (opened.opened, opened.closed) == (1, 1)
+
+    async def test_dry_run_writes_nothing(self) -> None:
+        session = self.session()
+        provider = FakeProvider({"dogpatch": [reading()], "mosaic": [reading()]})
+
+        await load_and_poll(
+            session,  # type: ignore[arg-type]
+            lambda: FakeOpenProvider(provider),
+            now=NOW,
+            dry_run=True,
+        )
+
+        assert not any("busyness" in sql(statement) for statement in session.statements[2:])
 
 
 def test_gym_result_counts_bars() -> None:
